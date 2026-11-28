@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Saved logins are encrypted with a Keystore key that never leaves the device, so a
+     restored copy can't be read. Android 12+ uses this instead of allowBackup. -->
+<data-extraction-rules>
+    <cloud-backup><exclude domain="root"/><exclude domain="sharedpref"/><exclude domain="database"/><exclude domain="file"/><exclude domain="external"/></cloud-backup>
+    <device-transfer><exclude domain="root"/><exclude domain="sharedpref"/><exclude domain="database"/><exclude domain="file"/><exclude domain="external"/></device-transfer>
+</data-extraction-rules>

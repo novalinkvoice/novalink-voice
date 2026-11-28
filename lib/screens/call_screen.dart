@@ -114,19 +114,68 @@ class _CallScreenState extends State<CallScreen> {
   ]);
 
   Widget _activeActions(CallInfo c) => Column(children: [
-    if (c.connected) Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+    // Mute + audio route are available the moment there's a call — so you can switch to
+    // speaker or the car while it's still dialing, not only after the far end answers.
+    // Keypad / Hold / Transfer need a connected call.
+    Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
         _toggle(c.muted ? Icons.mic_off : Icons.mic, 'Mute', c.muted, () => p.mute(!c.muted)),
-        _toggle(Icons.volume_up, 'Speaker', c.speaker, () => p.speaker(!c.speaker)),
-        _toggle(Icons.dialpad, 'Keypad', _keypad, () => setState(() => _keypad = !_keypad)),
-        _toggle(c.paused ? Icons.play_arrow : Icons.pause, c.paused ? 'Resume' : 'Hold', c.paused, () => p.hold(!c.paused)),
-        _toggle(Icons.phone_forwarded, 'Transfer', false, _transfer),
+        _audioButton(c),
+        if (c.connected) _toggle(Icons.dialpad, 'Keypad', _keypad, () => setState(() => _keypad = !_keypad)),
+        if (c.connected) _toggle(c.paused ? Icons.play_arrow : Icons.pause, c.paused ? 'Resume' : 'Hold', c.paused, () => p.hold(!c.paused)),
+        if (c.connected) _toggle(Icons.phone_forwarded, 'Transfer', false, _transfer),
       ]),
     ),
     const SizedBox(height: 28),
     _bigButton(Icons.call_end, NL.red, c.ended ? 'Ended' : 'End call', c.ended ? null : p.hangup),
   ]);
+
+  /// Output-route control. With only earpiece + speaker it's a plain speaker toggle; when a car
+  /// or headset is connected it opens a picker so you can choose where the call audio goes.
+  Widget _audioButton(CallInfo c) {
+    final hasExtra = c.routes.any((r) => r.type == 'bluetooth' || r.type == 'wired');
+    final cur = c.currentRoute;
+    if (!hasExtra) {
+      // iOS reports speaker state as a flag, not a route list — fall back to it there.
+      final onSpk = cur?.type == 'speaker' || c.speaker;
+      return _toggle(Icons.volume_up, 'Speaker', onSpk, () => p.speaker(!onSpk));
+    }
+    return _toggle(_routeIcon(cur?.type ?? 'earpiece'), _routeCategory(cur?.type),
+        cur?.type != 'earpiece', () => _pickRoute(c));
+  }
+
+  void _pickRoute(CallInfo c) => showModalBottomSheet(
+    context: context, backgroundColor: NL.purpleDeep,
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+    builder: (ctx) => SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [
+      const Padding(padding: EdgeInsets.fromLTRB(20, 16, 20, 8), child: Align(
+        alignment: Alignment.centerLeft,
+        child: Text('Audio', style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600)))),
+      for (final r in c.routes) ListTile(
+        leading: Icon(_routeIcon(r.type), color: r.id == c.route ? NL.cyan : Colors.white),
+        title: Text(_routeName(r), style: TextStyle(color: r.id == c.route ? NL.cyan : Colors.white)),
+        trailing: r.id == c.route ? const Icon(Icons.check, color: NL.cyan) : null,
+        onTap: () { p.audioRoute(r.id); Navigator.pop(ctx); },
+      ),
+      const SizedBox(height: 8),
+    ])),
+  );
+
+  IconData _routeIcon(String type) => switch (type) {
+    'speaker' => Icons.volume_up,
+    'bluetooth' => Icons.bluetooth_audio,
+    'wired' => Icons.headset,
+    _ => Icons.phone_in_talk,
+  };
+  // The device's own name in the picker (so the car reads "Bronco"), with a sensible fallback.
+  String _routeName(AudioRoute r) => r.name.isNotEmpty ? r.name : _routeCategory(r.type);
+  String _routeCategory(String? type) => switch (type) {
+    'speaker' => 'Speaker',
+    'bluetooth' => 'Bluetooth',
+    'wired' => 'Headset',
+    _ => 'Phone',
+  };
 
   Widget _toggle(IconData icon, String label, bool on, VoidCallback onTap) => Column(children: [
     Material(

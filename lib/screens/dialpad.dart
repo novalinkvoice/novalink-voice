@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../address_book.dart';
 import '../phone.dart';
 import '../theme.dart';
@@ -56,6 +57,27 @@ class DialpadSheet extends StatefulWidget {
 class _DialpadSheetState extends State<DialpadSheet> {
   String _num = '';
 
+  /// Keep what a dial pad can dial: digits, * and #, and a leading +.
+  /// "+1 (903) 328-0156", "903.328.0156" and "tel:9033280156" all paste cleanly.
+  static String _dialable(String raw) {
+    final t = raw.trim().replaceFirst(RegExp(r'^tel:', caseSensitive: false), '');
+    final digits = t.replaceAll(RegExp(r'[^0-9*#]'), '');
+    return t.startsWith('+') && digits.isNotEmpty ? '+$digits' : digits;
+  }
+
+  Future<void> _paste() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final n = _dialable(clip?.text ?? '');
+    if (!mounted) return;
+    if (n.isEmpty) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('No phone number on the clipboard')));
+      return;
+    }
+    HapticFeedback.selectionClick();
+    setState(() => _num = n);
+  }
+
   @override
   Widget build(BuildContext context) {
     return SafeArea(child: Padding(
@@ -66,10 +88,21 @@ class _DialpadSheetState extends State<DialpadSheet> {
           padding: const EdgeInsets.fromLTRB(24, 18, 12, 12),
           child: Row(children: [
             const SizedBox(width: 48),
-            Expanded(child: Text(_num.isEmpty ? 'Enter a number' : fmtNumber(_num),
-                textAlign: TextAlign.center, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: _num.isEmpty ? 18 : 30, fontWeight: FontWeight.w500,
-                    color: _num.isEmpty ? NL.muted : NL.ink))),
+            // Long-press the number to paste, like the phone's own dialer.
+            Expanded(child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onLongPress: _paste,
+              child: _num.isEmpty
+                  ? Column(mainAxisSize: MainAxisSize.min, children: [
+                      const Text('Enter a number', textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w500, color: NL.muted)),
+                      TextButton.icon(onPressed: _paste,
+                          icon: const Icon(Icons.content_paste, size: 18), label: const Text('Paste')),
+                    ])
+                  : Text(fmtNumber(_num),
+                      textAlign: TextAlign.center, maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w500, color: NL.ink)),
+            )),
             SizedBox(width: 48, child: _num.isEmpty ? null : IconButton(
                 icon: const Icon(Icons.backspace_outlined, color: NL.muted),
                 onPressed: () => setState(() => _num = _num.substring(0, _num.length - 1)),

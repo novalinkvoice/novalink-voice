@@ -2,6 +2,8 @@
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    <!-- Route call audio to Bluetooth earbuds / the car (Android 12+ gates BT devices on this). -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
@@ -20,6 +22,8 @@
     <uses-permission android:name="android.permission.READ_CONTACTS"/>
     <application
         android:label="NovaLink Voice"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:name=".NovaLinkApplication"
         android:icon="@mipmap/ic_launcher">
         <activity
@@ -47,7 +51,7 @@
         <!-- Linphone SDK's FCM receiver: fetches the push token and delivers
              Flexisip's push-wake data messages to the Core. -->
         <service
-            android:name="org.linphone.core.tools.firebase.FirebaseMessaging"
+            android:name=".NovaLinkFirebaseMessaging"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT"/>

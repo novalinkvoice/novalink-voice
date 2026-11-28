@@ -11,8 +11,8 @@ import android.os.Build
 import android.os.IBinder
 
 /**
- * Foreground service that keeps the process (and mic) alive for the duration of a
- * call — required when the app was woken from a killed state by a push.
+ * Foreground service that keeps the process, network and mic alive for the duration of a
+ * call, from the push that announces it (see NovaLinkFirebaseMessaging) to the hang-up.
  */
 class CallService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null

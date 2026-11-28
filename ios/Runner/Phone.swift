@@ -32,6 +32,9 @@ final class Phone: NSObject {
     private var lastRegState = "None"
     private var lastRegMessage = ""
     private var voipToken: String?
+    /// Authoritative speaker state for the UI. We route via AVAudioSession.overrideOutputAudioPort,
+    /// which the Linphone output-device type doesn't reflect, so the button must read this, not the device.
+    private var speakerOn = false
 
     // CallKit
     private let provider: CXProvider
@@ -87,7 +90,13 @@ final class Phone: NSObject {
             #else
             LoggingService.Instance.logLevel = .Warning
             #endif
-            let c = try Factory.Instance.createCore(configPath: nil, factoryConfigPath: nil, systemContext: nil)
+            // Persistent config so the SIP instance-id (+sip.instance / GRUU) is STABLE across launches.
+            // With a nil (in-memory) config it regenerated every launch, so each relaunch made a NEW
+            // registrar binding and the old ones lingered ~1 h — calls then forked to dead registrations
+            // ("calling but no ring"). A stable id makes a re-REGISTER replace the binding instead.
+            let cfgPath = (try? FileManager.default.url(for: .libraryDirectory, in: .userDomainMask,
+                              appropriateFor: nil, create: true))?.appendingPathComponent("linphonerc").path
+            let c = try Factory.Instance.createCore(configPath: cfgPath, factoryConfigPath: nil, systemContext: nil)
             let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
             c.setUserAgent(name: "NovaLink Voice iOS", version: ver)
             // Verify the server against the Let's Encrypt roots shipped with the app
@@ -180,7 +189,7 @@ final class Phone: NSObject {
             "name": remote?.displayName ?? "",
             "duration": call.duration,
             "muted": !(core?.micEnabled ?? true),
-            "speaker": call.outputAudioDevice?.type == .Speaker,
+            "speaker": speakerOn,
             "paused": state == .Paused || state == .Pausing,
         ]
     }
@@ -229,10 +238,16 @@ final class Phone: NSObject {
     /// Contact params (RFC 8599, as Flexisip expects): pn-provider=apns|apns.dev,
     /// pn-param=TEAMID.bundle.voip, pn-prid=<token>:voip.
     private func applyPush(to params: AccountParams) {
-        guard let token = voipToken else { params.pushNotificationAllowed = false; return }
+        guard let token = voipToken else {
+            NSLog("NovaLink: applyPush — no VoIP token yet, registering WITHOUT push (app won't ring when closed)")
+            params.pushNotificationAllowed = false; return
+        }
         params.pushNotificationAllowed = true
         params.remotePushNotificationAllowed = false
-        guard let cfg = params.pushNotificationConfig else { return }
+        guard let cfg = params.pushNotificationConfig else {
+            NSLog("NovaLink: applyPush — pushNotificationConfig is nil, cannot stamp token")
+            return
+        }
         let bundle = Bundle.main.bundleIdentifier ?? "com.novalinkfiber.novalinkvoice"
         let team = Bundle.main.infoDictionary?["NLTeamID"] as? String ?? ""
         #if DEBUG
@@ -260,15 +275,21 @@ final class Phone: NSObject {
     func logout() {
         guard let c = ensureCore() else { return }
         try? c.terminateAllCalls()
-        // Unregister so FusionPBX stops routing (and Flexisip stops pushing) to this phone.
+        // Send an explicit un-REGISTER (Expires: 0) and let it actually go out BEFORE we wipe the
+        // account — otherwise the binding lingers on Flexisip and keeps catching forked calls.
         for a in c.accountList {
             if let p = a.params?.clone() { p.registerEnabled = false; a.params = p }
         }
-        c.clearAccounts(); c.clearAllAuthInfo()
-        c.clearCallLogs()
+        c.refreshRegisters()
         Keychain.delete("login")
         lastRegState = "None"
         emit(["type": "registration", "state": "None", "message": ""])
+        emit(["type": "push", "ready": false])
+        // Give the un-REGISTER ~1.5 s to be sent/acked, then tear the account fully down.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let c = self?.core else { return }
+            c.clearAccounts(); c.clearAllAuthInfo(); c.clearCallLogs()
+        }
     }
 
     func savedIdentity() -> [String: Any?] {
@@ -360,12 +381,21 @@ final class Phone: NSObject {
 
     func setSpeaker(_ on: Bool) {
         guard let call = active else { return }
-        let want: AudioDevice.Kind = on ? .Speaker : .Earpiece
         let devs = core?.audioDevices ?? []
         let wired: [AudioDevice.Kind] = [.Bluetooth, .Headset, .Headphones]
-        let dev = devs.first(where: { $0.type == want })
-            ?? (on ? nil : devs.first(where: { wired.contains($0.type) }))
+        // ON -> loudspeaker. OFF -> a connected wired/BT device if present, else the earpiece.
+        let dev: AudioDevice? = on
+            ? devs.first(where: { $0.type == .Speaker })
+            : (devs.first(where: { wired.contains($0.type) }) ?? devs.first(where: { $0.type == .Earpiece }))
         if let dev = dev { call.outputAudioDevice = dev }
+        // Reliable iOS route control: force the AVAudioSession output port so OFF always releases the
+        // loudspeaker back to the earpiece — even when Linphone didn't enumerate a discrete earpiece
+        // device (that nil-lookup was why the speaker wouldn't turn off). Skip when routing to a
+        // headset/BT, which manage their own output.
+        if !wired.contains(dev?.type ?? .Unknown) {
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(on ? .speaker : .none)
+        }
+        speakerOn = on
         emit(callEvent(call, call.state))
     }
 
@@ -415,8 +445,10 @@ final class Phone: NSObject {
                     core.configureAudioSession()
                     try? call.accept()
                 }
-            } else {
-                // App was awake and registered: no push, announce it ourselves.
+            } else if uuid(for: call) == nil {
+                // App was awake and registered: no push, announce it ourselves — but only ONCE.
+                // A repeated IncomingReceived for the same call must not spawn a second CallKit
+                // ring / answer button (that re-popping is what made decline "not work").
                 let id = UUID()
                 calls[id] = call
                 reportIncoming(id, caller: call.remoteAddress)
@@ -428,6 +460,7 @@ final class Phone: NSObject {
         case .OutgoingRinging, .OutgoingEarlyMedia:
             if let id = uuid(for: call) { provider.reportOutgoingCall(with: id, startedConnectingAt: Date()) }
         case .End, .Error, .Released:
+            speakerOn = false   // next call starts on the earpiece
             if let id = uuid(for: call) {
                 if state != .Released {
                     let reason: CXCallEndedReason =
@@ -466,12 +499,16 @@ final class Phone: NSObject {
 extension Phone: PKPushRegistryDelegate {
     func pushRegistry(_ registry: PKPushRegistry, didUpdate credentials: PKPushCredentials, for type: PKPushType) {
         voipToken = credentials.token.map { String(format: "%02x", $0) }.joined()
+        NSLog("NovaLink: APNs VoIP token obtained (len \(voipToken?.count ?? 0)) — re-registering with push")
         refreshPushParams()
+        emit(["type": "push", "ready": true])
     }
 
     func pushRegistry(_ registry: PKPushRegistry, didInvalidatePushTokenFor type: PKPushType) {
+        NSLog("NovaLink: APNs VoIP token invalidated")
         voipToken = nil
         refreshPushParams()
+        emit(["type": "push", "ready": false])
     }
 
     func pushRegistry(_ registry: PKPushRegistry, didReceiveIncomingPushWith payload: PKPushPayload,
@@ -541,7 +578,9 @@ extension Phone: CXProviderDelegate {
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         if let call = calls[action.callUUID] {
             if call.state == .IncomingReceived || call.state == .IncomingEarlyMedia {
-                try? call.decline(reason: .Declined)
+                // 486 Busy (not 603 Decline) so FusionPBX's call-forward-busy sends the caller
+                // to voicemail, matching normal "decline = voicemail" phone behaviour.
+                try? call.decline(reason: .Busy)
             } else {
                 try? call.terminate()
             }

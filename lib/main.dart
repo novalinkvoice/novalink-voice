@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'phone.dart';
 import 'portal.dart';
@@ -7,7 +8,14 @@ import 'screens/home_screen.dart';
 import 'screens/login_screen.dart';
 import 'theme.dart';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  // Softphone UI is portrait-only: landscape overflows the dialpad and call
+  // screens (bottom rows clipped off-screen). Revisit with responsive layouts
+  // post-launch if landscape is ever wanted.
+  await SystemChrome.setPreferredOrientations(
+    const [DeviceOrientation.portraitUp, DeviceOrientation.portraitDown],
+  );
   registerAppLicenses();
   runApp(const NovaLinkVoiceApp());
 }
@@ -37,7 +45,7 @@ class _StartupGateState extends State<StartupGate> {
   void initState() { super.initState(); _route(); }
 
   Future<void> _route() async {
-    await [Permission.microphone, Permission.notification].request();
+    await [Permission.microphone, Permission.notification, Permission.bluetoothConnect].request();
     Widget next = const LoginScreen();
     try {
       final s = await PhoneState.I.status();

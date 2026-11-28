@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_contacts/flutter_contacts.dart';
@@ -24,6 +25,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _tab = 0;
   bool _callShown = false;
   Map<String, dynamic> _me = {};
+  List<Map<String, dynamic>> _queues = [];
+  bool _queueBusy = false;
+  Timer? _queueTimer;
 
   @override
   void initState() {
@@ -32,13 +36,40 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     p.addListener(_changed);
     p.status().then((s) { if (mounted) setState(() => _me = s); });
     WidgetsBinding.instance.addPostFrameCallback((_) => _changed());
+    _loadQueues();
+    // A manager can log them out from the Call Center tab while the app is open.
+    _queueTimer = Timer.periodic(const Duration(seconds: 30), (_) => _loadQueues());
+  }
+
+  Future<void> _loadQueues() async {
+    try {
+      final q = await Portal.I.queueLines();
+      if (mounted && !_queueBusy) setState(() => _queues = q);
+    } catch (_) {}   // not fatal: the button just keeps its last state
+  }
+
+  bool get _inQueue => _queues.any((q) => q['available'] == true);
+
+  Future<void> _toggleQueue() async {
+    final want = !_inQueue;
+    setState(() => _queueBusy = true);
+    try {
+      for (final q in _queues) {
+        await Portal.I.setQueueLine(q['extension'] as String, q['sip_domain'] as String, want);
+      }
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Couldn\'t change that: $e')));
+    }
+    _queueBusy = false;
+    await _loadQueues();
+    if (mounted) setState(() {});
   }
 
   @override
-  void dispose() { WidgetsBinding.instance.removeObserver(this); p.removeListener(_changed); super.dispose(); }
+  void dispose() { _queueTimer?.cancel(); WidgetsBinding.instance.removeObserver(this); p.removeListener(_changed); super.dispose(); }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState s) { if (s == AppLifecycleState.resumed) p.refresh(); }
+  void didChangeAppLifecycleState(AppLifecycleState s) { if (s == AppLifecycleState.resumed) { p.refresh(); _loadQueues(); } }
 
   void _changed() {
     if (!mounted) return;
@@ -125,7 +156,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ])),
           ]),
         ),
-        actions: [if (_tab == 0) PopupMenuButton<String>(
+        actions: [if (_queues.isNotEmpty) ActionChip(
+          avatar: Icon(Icons.circle, size: 12, color: _inQueue ? NL.green : NL.red),
+          label: Text(_inQueue ? 'In queue' : 'Out of queue'),
+          tooltip: _inQueue ? 'Taking queue calls. Tap to step away.'
+              : 'Not taking queue calls. Direct calls still ring. Tap to come back.',
+          onPressed: _queueBusy ? null : _toggleQueue,
+        ), if (_tab == 0) PopupMenuButton<String>(
           onSelected: (v) { if (v == 'clear') p.clearCallLogs(); },
           itemBuilder: (_) => const [PopupMenuItem(value: 'clear', child: Text('Clear call history'))])],
       ),

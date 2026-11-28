@@ -14,9 +14,15 @@ import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.telecom.CallAudioState
+import android.telecom.CallEndpoint
 import android.telecom.PhoneAccount
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
+import java.util.concurrent.Executor
+import androidx.annotation.RequiresApi
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import org.linphone.core.Account
@@ -29,6 +35,7 @@ import org.linphone.core.Factory
 import org.linphone.core.MediaEncryption
 import org.linphone.core.Reason
 import org.linphone.core.RegistrationState
+import org.linphone.core.LogLevel
 import org.linphone.core.TransportType
 
 /**
@@ -61,6 +68,17 @@ object Phone {
     private var incomingName: String = ""
     private var phoneAccountHandle: PhoneAccountHandle? = null
 
+    // Audio route as Telecom reports it (CallAudioState.ROUTE_*); null = no Telecom call.
+    @Volatile private var telecomRoute: Int? = null
+    @Volatile private var telecomRouteMask: Int = 0
+    // What the user picked (e.g. Speaker while the call was still ringing); applied once media runs,
+    // for the non-Telecom fallback path where Telecom isn't driving the route.
+    @Volatile private var desiredRoute: Int? = null
+    // Outgoing call waiting for Telecom to hand us a Connection.
+    @Volatile private var pendingOutgoing: String? = null
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    fun mainExecutor(): Executor = Executor { main.post(it) }
+
     private val listener = object : CoreListenerStub() {
         override fun onAccountRegistrationStateChanged(
             core: Core, account: Account, state: RegistrationState?, message: String
@@ -78,6 +96,7 @@ object Phone {
             currentCall = if (ended) core.currentCall ?: core.calls.firstOrNull { it != call } else call
             when (state) {
                 Call.State.IncomingReceived -> {
+                    core.reloadSoundDevices()   // pick up a headset/car/earbuds connected since startup
                     incomingCaller = userPart(call.remoteAddress.asStringUriOnly())
                     incomingName = call.remoteAddress.displayName ?: ""
                     // Hand the call to Telecom so the OS grants mic/audio when we answer
@@ -85,22 +104,33 @@ object Phone {
                     // onShowIncomingCallUi() -> we post the ringing notification.
                     if (!startTelecomIncoming()) showIncomingCallUi()   // fallback if Telecom unavailable
                 }
-                Call.State.OutgoingInit -> CallService.start(appCtx)
+                Call.State.OutgoingInit -> { core.reloadSoundDevices(); CallService.start(appCtx) }
                 Call.State.Connected, Call.State.StreamsRunning -> {
                     cancelIncomingNotification()
                     CallService.start(appCtx)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                         NovaLinkConnection.current?.setActive()
+                    // Streams are (re)built on answer, re-INVITE and resume: point them at
+                    // the route Telecom chose, or they fall back to the earpiece.
+                    if (state == Call.State.StreamsRunning) applyRoute(call)
                 }
                 Call.State.End, Call.State.Released, Call.State.Error -> {
                     cancelIncomingNotification()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                         NovaLinkConnection.current?.finish(android.telecom.DisconnectCause.REMOTE)
-                    if (core.callsNb == 0) CallService.stop(appCtx)
+                    if (core.callsNb == 0) { CallService.stop(appCtx); telecomRoute = null; desiredRoute = null }
                 }
                 else -> {}
             }
             emit(callEvent(call, state, message))
+        }
+
+        override fun onAudioDevicesListUpdated(core: Core) {
+            // A headset / car / earbuds just (dis)connected: re-point the live call at the
+            // right device (the reload may be what finally made a Bluetooth device appear)
+            // and refresh the UI's route options.
+            core.calls.forEach { applyRoute(it) }
+            currentCall?.let { emit(callEvent(it, it.state)) }
         }
     }
 
@@ -115,9 +145,114 @@ object Phone {
         "name" to (call.remoteAddress.displayName ?: ""),
         "duration" to call.duration,
         "muted" to !(core?.isMicEnabled ?: true),
-        "speaker" to (call.outputAudioDevice?.type == AudioDevice.Type.Speaker),
+        "route" to currentRouteId(call),
+        "routes" to audioRoutes(),
+        "speaker" to (currentType(call) == "speaker"),
+        "bluetooth" to (currentType(call) == "bluetooth"),
         "paused" to (state == Call.State.Paused || state == Call.State.Pausing),
     )
+
+    /** Where the call's audio is going now, as a short name the UI understands. */
+    private fun currentRouteName(call: Call?): String {
+        telecomRoute?.let {
+            return when (it) {
+                CallAudioState.ROUTE_SPEAKER -> "speaker"
+                CallAudioState.ROUTE_BLUETOOTH -> "bluetooth"
+                CallAudioState.ROUTE_WIRED_HEADSET -> "wired"
+                else -> "earpiece"
+            }
+        }
+        return when (call?.outputAudioDevice?.type) {
+            AudioDevice.Type.Speaker -> "speaker"
+            AudioDevice.Type.Bluetooth, AudioDevice.Type.HearingAid -> "bluetooth"
+            AudioDevice.Type.Headset, AudioDevice.Type.Headphones -> "wired"
+            else -> "earpiece"
+        }
+    }
+
+    /** The routes the user can pick right now — from Telecom when it's driving, else from Linphone. */
+    private fun availableRoutes(): List<String> {
+        val mask = telecomRouteMask
+        if (telecomRoute != null && mask != 0) {
+            val out = mutableListOf<String>()
+            if (mask and CallAudioState.ROUTE_EARPIECE != 0) out += "earpiece"
+            if (mask and CallAudioState.ROUTE_SPEAKER != 0) out += "speaker"
+            if (mask and CallAudioState.ROUTE_BLUETOOTH != 0) out += "bluetooth"
+            if (mask and CallAudioState.ROUTE_WIRED_HEADSET != 0) out += "wired"
+            return out
+        }
+        val devices = core?.audioDevices ?: return emptyList()
+        fun has(vararg t: AudioDevice.Type) =
+            devices.any { d -> d.type in t && d.hasCapability(AudioDevice.Capabilities.CapabilityPlay) }
+        val out = mutableListOf<String>()
+        if (has(AudioDevice.Type.Earpiece)) out += "earpiece"
+        if (has(AudioDevice.Type.Speaker)) out += "speaker"
+        if (has(AudioDevice.Type.Bluetooth, AudioDevice.Type.HearingAid)) out += "bluetooth"
+        if (has(AudioDevice.Type.Headset, AudioDevice.Type.Headphones)) out += "wired"
+        return out
+    }
+
+    private fun routeLabel(type: String) = when (type) {
+        "speaker" -> "Speaker"
+        "bluetooth" -> "Bluetooth"
+        "wired" -> "Headset"
+        else -> "Phone"
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun endpointTypeName(type: Int) = when (type) {
+        CallEndpoint.TYPE_SPEAKER -> "speaker"
+        CallEndpoint.TYPE_BLUETOOTH -> "bluetooth"
+        CallEndpoint.TYPE_WIRED_HEADSET -> "wired"
+        CallEndpoint.TYPE_EARPIECE -> "earpiece"
+        else -> "unknown"
+    }
+
+    /**
+     * The selectable audio devices for the UI picker. On Android 14+ Telecom hands us one entry
+     * per physical device — so two Bluetooth devices (the car and the earbuds) show up separately,
+     * each with its own name and stable id. Older Android (or before Telecom is driving) falls back
+     * to one entry per route category.
+     */
+    private fun audioRoutes(): List<Map<String, String>> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val eps = NovaLinkConnection.current?.availableEndpoints().orEmpty()
+            if (eps.isNotEmpty()) return eps.map {
+                mapOf("id" to it.identifier.toString(),
+                      "type" to endpointTypeName(it.endpointType),
+                      "name" to it.endpointName.toString())
+            }
+        }
+        return availableRoutes().map { mapOf("id" to it, "type" to it, "name" to routeLabel(it)) }
+    }
+
+    /** Id of the device the call audio is on now (a specific endpoint id on 14+, else a route name). */
+    private fun currentRouteId(call: Call?): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            NovaLinkConnection.current?.activeEndpoint()?.let { return it.identifier.toString() }
+        return currentRouteName(call)
+    }
+
+    /** Category of the current device, for the speaker/bluetooth flags. */
+    private fun currentType(call: Call?): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            NovaLinkConnection.current?.activeEndpoint()?.let { return endpointTypeName(it.endpointType) }
+        return currentRouteName(call)
+    }
+
+    /** Name of the active Telecom endpoint (14+) so Linphone opens that same device's mic/speaker. */
+    private fun activeEndpointName(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        return NovaLinkConnection.current?.activeEndpoint()?.endpointName?.toString()
+    }
+
+    /** Telecom's endpoints (or the active one) changed: realign Linphone's device and refresh the UI. */
+    fun onEndpointsChanged() {
+        main.post {
+            core?.calls?.forEach { applyRoute(it) }
+            currentCall?.let { emit(callEvent(it, it.state)) }
+        }
+    }
 
     private fun emit(m: Map<String, Any?>) { onEvent?.invoke(m) }
 
@@ -129,7 +264,18 @@ object Phone {
 
     // ---- credentials (Android Keystore-backed) ----
 
-    private fun prefs(ctx: Context): SharedPreferences {
+    private fun prefs(ctx: Context): SharedPreferences = try {
+        openPrefs(ctx)
+    } catch (e: Exception) {
+        // Encrypted with a key this install doesn't have, such as a copy restored from an
+        // older backup. It can never be read, and this runs at startup, so an exception here
+        // would crash the app on every launch. Start clean: they just sign in again.
+        android.util.Log.w("NLV-CALL", "saved login unreadable, clearing it", e)
+        ctx.deleteSharedPreferences(SECURE_PREFS)
+        openPrefs(ctx)
+    }
+
+    private fun openPrefs(ctx: Context): SharedPreferences {
         val key = MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
         return EncryptedSharedPreferences.create(
             ctx, SECURE_PREFS, key,
@@ -144,6 +290,7 @@ object Phone {
         // The May prototype kept a test SIP password in plain prefs; drop it.
         appCtx.deleteSharedPreferences(LEGACY_PREFS)
         Factory.instance().enableLogcatLogs(true)
+        if (BuildConfig.DEBUG) Factory.instance().loggingService.setLogLevel(LogLevel.Debug)
         val c = Factory.instance().createCore(null, null, appCtx)
         c.setUserAgent("NovaLink Voice Android", BuildConfig.VERSION_NAME)
         // Verify the server: Let's Encrypt roots shipped in assets (the SDK's own
@@ -192,6 +339,7 @@ object Phone {
             )
             val account = PhoneAccount.builder(handle, "NovaLink Voice")
                 .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
+                .addSupportedUriScheme(PhoneAccount.SCHEME_SIP)   // so placeCall() accepts our calls
                 .build()
             tm.registerPhoneAccount(account)
             phoneAccountHandle = handle
@@ -256,15 +404,19 @@ object Phone {
     fun logout(context: Context) {
         val c = ensureCore(context)
         c.terminateAllCalls()
-        // Unregister so FusionPBX stops routing (and Flexisip stops pushing) to this phone.
+        // Send an explicit un-REGISTER (Expires: 0) and let it actually go out BEFORE we wipe the
+        // account — otherwise the binding lingers on Flexisip and keeps catching forked calls.
         c.accountList.forEach { a ->
             val p = a.params.clone(); p.isRegisterEnabled = false; a.params = p
         }
-        c.clearAccounts(); c.clearAllAuthInfo()
-        c.clearCallLogs()
+        c.refreshRegisters()
         prefs(appCtx).edit().clear().apply()
         lastRegState = "None"
         emit(mapOf("type" to "registration", "state" to "None", "message" to ""))
+        // Give the un-REGISTER ~1.5 s to be sent/acked, then tear the account fully down.
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            c.clearAccounts(); c.clearAllAuthInfo(); c.clearCallLogs()
+        }, 1500)
     }
 
     /** What the UI uses on startup to decide login screen vs app. */
@@ -289,6 +441,8 @@ object Phone {
     }
 
     fun refreshRegistration() { core?.refreshRegisters() }
+
+    fun hasCalls() = (core?.callsNb ?: 0) > 0
 
     // ---- calls ----
 
@@ -320,15 +474,62 @@ object Phone {
         return "voip"
     }
 
+    /**
+     * Outgoing calls go through Telecom like incoming ones, so Telecom owns the audio
+     * route (car Bluetooth, speaker) for every call. Telecom answers with
+     * onCreateOutgoingConnection -> [onTelecomOutgoingReady], which sends the INVITE.
+     * If Telecom is unavailable, refuses, or doesn't answer in 3 s, call directly.
+     */
     private fun placeVoipCall(target: String) {
-        val c = ensureCore(appCtx)
         val domain = prefs(appCtx).getString("domain", null) ?: return
         val clean = target.trim()
         val uri = if (clean.startsWith("sip:")) clean else "sip:${clean.filter { it.isDigit() || it in "*#+" }}@$domain"
-        val addr = c.interpretUrl(uri, false) ?: return
-        val cp = c.createCallParams(null) ?: return
+        val handle = phoneAccountHandle
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || handle == null) { invite(uri); return }
+        pendingOutgoing = uri
+        try {
+            val tm = appCtx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            tm.placeCall(Uri.fromParts("sip", uri.removePrefix("sip:"), null),
+                Bundle().apply { putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle) })
+            main.postDelayed({ takePendingOutgoing()?.let { invite(it) } }, 3000)
+        } catch (e: Exception) {
+            android.util.Log.w("NLV-CALL", "Telecom placeCall failed, calling directly", e)
+            takePendingOutgoing()?.let { invite(it) }
+        }
+    }
+
+    @Synchronized private fun takePendingOutgoing(): String? = pendingOutgoing.also { pendingOutgoing = null }
+
+    fun onTelecomOutgoingReady(@Suppress("UNUSED_PARAMETER") target: String) {
+        main.post {
+            val uri = takePendingOutgoing()
+            if (uri != null) invite(uri)
+            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // The 3 s fallback already placed the call; adopt it, or drop the stray connection.
+                val call = currentCall
+                if (call == null) NovaLinkConnection.current?.finish(android.telecom.DisconnectCause.ERROR)
+                else if (call.state == Call.State.StreamsRunning) NovaLinkConnection.current?.setActive()
+            }
+        }
+    }
+
+    fun onTelecomOutgoingFailed(@Suppress("UNUSED_PARAMETER") target: String) {
+        main.post { takePendingOutgoing()?.let { invite(it) } }
+    }
+
+    private fun invite(uri: String) {
+        val c = ensureCore(appCtx)
+        val addr = c.interpretUrl(uri, false)
+        val cp = c.createCallParams(null)
+        if (addr == null || cp == null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                NovaLinkConnection.current?.finish(android.telecom.DisconnectCause.ERROR)
+            return
+        }
         cp.isVideoEnabled = false
         currentCall = c.inviteAddressWithParams(addr, cp)
+        if (currentCall == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            NovaLinkConnection.current?.finish(android.telecom.DisconnectCause.ERROR)
     }
 
     fun answer() {
@@ -340,24 +541,132 @@ object Phone {
 
     fun decline() {
         val call = currentCall ?: return
+        // 486 Busy (not 603 Decline) so FusionPBX's call-forward-busy sends the caller to voicemail.
         if (call.state == Call.State.IncomingReceived || call.state == Call.State.IncomingEarlyMedia)
-            call.decline(Reason.Declined) else call.terminate()
+            call.decline(Reason.Busy) else call.terminate()
     }
 
-    fun hangup() { currentCall?.terminate() }   // connection.finish() follows on the End callback
+    fun hangup() {   // connection.finish() follows on the End callback
+        if (BuildConfig.DEBUG) android.util.Log.i("NLV-CALL", "hangup: currentCall=${currentCall?.state} calls=${core?.calls?.map { it.state }}")
+        val r = currentCall?.terminate()
+        if (BuildConfig.DEBUG) android.util.Log.i("NLV-CALL", "hangup: terminate returned $r")
+    }
 
     fun setMuted(muted: Boolean) {
         core?.isMicEnabled = !muted
         currentCall?.let { emit(callEvent(it, it.state)) }
     }
 
+    /**
+     * Speaker on, or off = back to the car/headset if one is connected, else the earpiece.
+     * With a Telecom call, Telecom makes the switch and [onTelecomRoute] applies it; changing
+     * only Linphone's device left Telecom routing elsewhere and the call went silent.
+     */
+    /** Speaker on, or off = back to the car/headset if one is connected, else the earpiece. */
     fun setSpeaker(on: Boolean) {
+        if (on) { setAudioRoute("speaker"); return }
+        val routes = availableRoutes()
+        setAudioRoute(when {
+            "bluetooth" in routes -> "bluetooth"
+            "wired" in routes -> "wired"
+            else -> "earpiece"
+        })
+    }
+
+    /**
+     * Pick a specific audio device by id. On Android 14+ this targets an exact Telecom endpoint,
+     * so "earbuds" means those earbuds, not whichever Bluetooth device happens to be first. If no
+     * endpoint matches (older Android, or the id is a plain route category), fall back to
+     * [setAudioRoute], which routes by category.
+     */
+    fun setAudioEndpoint(id: String) {
+        if (currentCall == null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val conn = NovaLinkConnection.current
+            if (conn != null && conn.requestEndpointId(id)) return   // Telecom confirms via onCallEndpointChanged
+        }
+        setAudioRoute(id)
+    }
+
+    /**
+     * Pick a specific route (earpiece | speaker | bluetooth | wired). With a Telecom call, Telecom
+     * makes the switch and [onTelecomRoute] applies it to the media — changing only Linphone's device
+     * would leave Telecom routing elsewhere and the call goes silent. Without Telecom, steer Linphone.
+     * The choice is remembered so picking it while the call is still ringing takes effect on connect.
+     */
+    fun setAudioRoute(name: String) {
         val call = currentCall ?: return
-        val want = if (on) AudioDevice.Type.Speaker else AudioDevice.Type.Earpiece
-        val dev = core?.audioDevices?.firstOrNull { it.type == want }
-            ?: if (!on) core?.audioDevices?.firstOrNull { it.type == AudioDevice.Type.Bluetooth || it.type == AudioDevice.Type.Headset || it.type == AudioDevice.Type.Headphones } else null
-        if (dev != null) call.outputAudioDevice = dev
+        val route = when (name) {
+            "speaker" -> CallAudioState.ROUTE_SPEAKER
+            "bluetooth" -> CallAudioState.ROUTE_BLUETOOTH
+            "wired" -> CallAudioState.ROUTE_WIRED_HEADSET
+            else -> CallAudioState.ROUTE_EARPIECE
+        }
+        val conn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) NovaLinkConnection.current else null
+        if (conn != null && telecomRoute != null) { conn.requestRoute(route); return }
+        // Telecom isn't driving yet (still dialing, or unavailable): steer Linphone now and
+        // remember the choice so it's honoured the moment Telecom/media comes up.
+        desiredRoute = route
+        applyRoute(call, route)
         emit(callEvent(call, call.state))
+    }
+
+    /** Telecom changed (or confirmed) the route. */
+    fun onTelecomRoute(route: Int, supportedMask: Int) {
+        main.post {
+            telecomRoute = route
+            telecomRouteMask = supportedMask
+            core?.reloadSoundDevices()   // a route to BT means a BT device exists — make sure Linphone has it
+            val want = desiredRoute       // a route the user picked before Telecom was ready
+            if (want != null) {
+                desiredRoute = null       // honour it once, then let Telecom own the route
+                if (want != route && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    NovaLinkConnection.current?.requestRoute(want)
+            }
+            core?.calls?.forEach { applyRoute(it) }
+            currentCall?.let { emit(callEvent(it, it.state)) }
+        }
+    }
+
+    /**
+     * Point the call's audio at [route] (default: Telecom's route; with no Telecom call,
+     * Bluetooth if connected, else the earpiece). Only the output is set: Linphone then
+     * picks the matching mic itself (car mic for the car, back mic for the speaker).
+     */
+    private fun applyRoute(call: Call, route: Int? = telecomRoute ?: desiredRoute,
+                           preferName: String? = activeEndpointName()) {
+        val devices = core?.audioDevices ?: return
+        fun pick(cap: AudioDevice.Capabilities, vararg t: AudioDevice.Type) = t.firstNotNullOfOrNull { type ->
+            devices.firstOrNull { it.type == type && it.hasCapability(cap) }
+        }
+        // Prefer the device whose name matches the chosen Telecom endpoint, so picking the car vs the
+        // earbuds opens that exact device; otherwise fall back to the first device of the type.
+        fun pickPref(cap: AudioDevice.Capabilities, vararg t: AudioDevice.Type): AudioDevice? {
+            if (preferName != null) devices.firstOrNull {
+                it.type in t && it.hasCapability(cap) && it.deviceName.equals(preferName, ignoreCase = true)
+            }?.let { return it }
+            return pick(cap, *t)
+        }
+        val P = AudioDevice.Capabilities.CapabilityPlay
+        val R = AudioDevice.Capabilities.CapabilityRecord
+        val out: AudioDevice?
+        var inp: AudioDevice? = null       // only overridden for routes with their own mic (BT/wired)
+        when (route) {
+            CallAudioState.ROUTE_SPEAKER -> out = pick(P, AudioDevice.Type.Speaker)
+            CallAudioState.ROUTE_BLUETOOTH -> {
+                out = pickPref(P, AudioDevice.Type.Bluetooth, AudioDevice.Type.HearingAid)
+                inp = pickPref(R, AudioDevice.Type.Bluetooth)             // use the car/earbud mic
+            }
+            CallAudioState.ROUTE_WIRED_HEADSET -> {
+                out = pickPref(P, AudioDevice.Type.Headset, AudioDevice.Type.Headphones)
+                inp = pickPref(R, AudioDevice.Type.Headset)
+            }
+            CallAudioState.ROUTE_EARPIECE -> out = pick(P, AudioDevice.Type.Earpiece)
+            else -> out = pick(P, AudioDevice.Type.Bluetooth, AudioDevice.Type.Headset,
+                AudioDevice.Type.Headphones, AudioDevice.Type.Earpiece)
+        }
+        if (out != null && call.outputAudioDevice?.id != out.id) call.outputAudioDevice = out
+        if (inp != null && call.inputAudioDevice?.id != inp.id) call.inputAudioDevice = inp
     }
 
     fun setHold(hold: Boolean) {

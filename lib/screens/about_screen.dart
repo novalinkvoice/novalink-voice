@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../theme.dart';
+import '../phone.dart';
 
 /// AGPL-3.0 requires the source to be easy to find from the app itself, so
 /// this screen links to the public repo and the tag for this exact build.
@@ -61,6 +62,22 @@ class _AboutScreenState extends State<AboutScreen> {
       const Center(child: Text('NovaLink Voice', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800))),
       const SizedBox(height: 4),
       Center(child: Text(_version.isEmpty ? '' : 'Version $_version', style: const TextStyle(color: NL.muted))),
+      const SizedBox(height: 8),
+      Center(
+        child: ListenableBuilder(
+          listenable: PhoneState.I,
+          builder: (_, __) {
+            final ok = PhoneState.I.pushReady;
+            return Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(ok ? Icons.notifications_active : Icons.notifications_off_outlined,
+                  size: 15, color: ok ? Colors.green : NL.muted),
+              const SizedBox(width: 6),
+              Text(ok ? 'Push: registered (rings when closed)' : 'Push: not registered',
+                  style: TextStyle(color: ok ? Colors.green : NL.muted, fontSize: 12)),
+            ]);
+          },
+        ),
+      ),
       const SizedBox(height: 24),
       const Text(
         'NovaLink Voice is free software, licensed under the GNU Affero General Public '

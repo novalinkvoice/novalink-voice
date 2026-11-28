@@ -61,6 +61,7 @@ class MainActivity : FlutterActivity() {
                         "hangup" -> { Phone.hangup(); result.success(true) }
                         "mute" -> { Phone.setMuted(call.argument<Boolean>("on") == true); result.success(true) }
                         "speaker" -> { Phone.setSpeaker(call.argument<Boolean>("on") == true); result.success(true) }
+                        "audioRoute" -> { Phone.setAudioEndpoint(s("route") ?: "earpiece"); result.success(true) }
                         "hold" -> { Phone.setHold(call.argument<Boolean>("on") == true); result.success(true) }
                         "dtmf" -> { Phone.sendDtmf(s("digit") ?: ""); result.success(true) }
                         "transfer" -> { Phone.transfer(s("target")!!); result.success(true) }
