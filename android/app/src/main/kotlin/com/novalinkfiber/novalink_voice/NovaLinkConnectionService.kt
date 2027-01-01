@@ -32,6 +32,7 @@ class NovaLinkConnectionService : ConnectionService() {
             setCallerDisplayName(caller, TelecomManager.PRESENTATION_ALLOWED)
             setRinging()
         }
+        Phone.audioPicker.newCall()
         NovaLinkConnection.current = conn
         return conn
     }
@@ -45,6 +46,7 @@ class NovaLinkConnectionService : ConnectionService() {
             setAddress(request?.address, TelecomManager.PRESENTATION_ALLOWED)
             setDialing()
         }
+        Phone.audioPicker.newCall()
         NovaLinkConnection.current = conn
         Phone.onTelecomOutgoingReady(target)
         return conn
@@ -75,7 +77,8 @@ class NovaLinkConnection : Connection() {
     /** Telecom tells us we may show our incoming-call UI now. */
     override fun onShowIncomingCallUi() { Phone.showIncomingCallUi() }
 
-    override fun onAnswer() { Phone.answer() }            // setActive() follows on StreamsRunning
+    /** Answered from outside the app: a watch, car or headset button. */
+    override fun onAnswer() { Phone.keepCurrentAudio(); Phone.answer() }   // setActive() follows on StreamsRunning
     override fun onReject() { Phone.decline(); finish(DisconnectCause.REJECTED) }
     override fun onDisconnect() { Phone.hangup(); finish(DisconnectCause.LOCAL) }
     override fun onAbort() { Phone.hangup(); finish(DisconnectCause.CANCELED) }

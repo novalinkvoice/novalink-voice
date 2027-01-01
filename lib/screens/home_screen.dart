@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_contacts/flutter_contacts.dart';
+import '../app_lock.dart';
 import '../address_book.dart';
 import '../phone.dart';
 import '../portal.dart';
@@ -74,6 +75,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _changed() {
     if (!mounted) return;
     setState(() {});
+    _heal();
     final c = p.call;
     if (c != null && !c.ended && !_callShown) {
       _callShown = true;
@@ -86,6 +88,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final n = number ?? await showModalBottomSheet<String>(context: context, isScrollControlled: true,
         showDragHandle: false, builder: (_) => DialpadSheet(registered: p.registered));
     if (n == null || n.isEmpty) return;
+    // 911 never waits for a fingerprint.
+    if (!PhoneState.isEmergency(n) && !await AppLock.I.unlock()) return;
     final how = await p.dial(n);
     if (how == 'emergency_native' && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -99,7 +103,44 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   String get _statusText => p.registered ? 'Ready for calls' : p.registering ? 'Connecting…'
       : p.registration == 'Failed' ? 'Not connected — tap to retry' : 'Offline';
 
-  void _account() => showModalBottomSheet(context: context, builder: (ctx) => SafeArea(child: Padding(
+  /// The calling password changed (another phone on this line was signed out): pick up the
+  /// new one. If the line is gone or this phone was signed out, the banner says so.
+  /// At most once a minute, so a refused phone can't keep knocking.
+  DateTime _healed = DateTime(2000);
+  Future<void> _heal() async {
+    if (p.registration != 'Failed' || !RegExp('forbidden|unauthorized|40[13]', caseSensitive: false).hasMatch(p.registrationMessage)) return;
+    if (p.call != null || DateTime.now().difference(_healed).inSeconds < 60) return;
+    _healed = DateTime.now();
+    try {
+      final prof = await Portal.I.profile();
+      for (final l in prof['lines'] as List) {
+        if (l['sip_username'] == _me['user'] && l['sip_domain'] == _me['domain']) {
+          await p.login(domain: l['sip_domain'] as String, username: l['sip_username'] as String,
+              password: l['sip_password'] as String, proxy: l['proxy'] as String, displayName: _me['name'] as String?);
+          return;
+        }
+      }
+      Portal.I.needsSignIn.value = true;
+    } catch (_) {}
+  }
+
+  Future<void> _toggleLock(BuildContext ctx) async {
+    final on = !AppLock.I.enabled;
+    if (on && !await AppLock.I.supported) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Set up a fingerprint, face or screen lock in your phone\'s settings first.')));
+    } else {
+      await AppLock.I.setEnabled(on);
+    }
+    if (ctx.mounted) Navigator.pop(ctx);
+  }
+
+  Future<void> _account() async {
+    if (!await AppLock.I.unlock() || !mounted) return;
+    _accountSheet();
+  }
+
+  void _accountSheet() => showModalBottomSheet(context: context, builder: (ctx) => SafeArea(child: Padding(
     padding: const EdgeInsets.all(20),
     child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
@@ -115,6 +156,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       OutlinedButton.icon(icon: const Icon(Icons.refresh), label: const Text('Reconnect'),
           onPressed: () { p.refresh(); Navigator.pop(ctx); }),
       const SizedBox(height: 8),
+      OutlinedButton.icon(icon: const Icon(Icons.fingerprint),
+          label: Text(AppLock.I.enabled ? 'Turn off fingerprint or face unlock' : 'Turn on fingerprint or face unlock'),
+          onPressed: () => _toggleLock(ctx)),
+      const SizedBox(height: 8),
       OutlinedButton.icon(icon: const Icon(Icons.info_outline), label: const Text('About NovaLink Voice'),
           onPressed: () { Navigator.pop(ctx);
             Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AboutScreen())); }),
@@ -122,7 +167,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       OutlinedButton.icon(icon: const Icon(Icons.logout, color: NL.red),
           label: const Text('Sign out', style: TextStyle(color: NL.red)),
           onPressed: () async {
-            await p.logout(); await Portal.I.signOut();
+            await p.logout(); await Portal.I.signOut(); AppLock.I.reset();
             if (!ctx.mounted) return;
             Navigator.of(ctx).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => const LoginScreen()), (_) => false);
           }),
@@ -137,9 +182,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final tabs = [
-      CallsTab(onDial: _dial),
-      ContactsTab(onDial: _dial),
-      VoicemailTab(onDial: _dial),
+      LockGate(child: CallsTab(onDial: _dial)),
+      LockGate(child: ContactsTab(onDial: _dial)),
+      LockGate(child: VoicemailTab(onDial: _dial)),
     ];
     return Scaffold(
       appBar: AppBar(
@@ -163,10 +208,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               : 'Not taking queue calls. Direct calls still ring. Tap to come back.',
           onPressed: _queueBusy ? null : _toggleQueue,
         ), if (_tab == 0) PopupMenuButton<String>(
-          onSelected: (v) { if (v == 'clear') p.clearCallLogs(); },
+          onSelected: (v) async { if (v == 'clear' && await AppLock.I.unlock()) p.clearCallLogs(); },
           itemBuilder: (_) => const [PopupMenuItem(value: 'clear', child: Text('Clear call history'))])],
       ),
-      body: IndexedStack(index: _tab, children: tabs),
+      body: Column(children: [
+        ValueListenableBuilder<bool>(valueListenable: Portal.I.needsSignIn, builder: (_, need, _) => !need
+            ? const SizedBox.shrink()
+            : MaterialBanner(
+                content: const Text('This phone was signed out. Sign in again to get your contacts, voicemail and calls.'),
+                actions: [TextButton(onPressed: () => Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(builder: (_) => const LoginScreen())), child: const Text('Sign in'))])),
+        Expanded(child: IndexedStack(index: _tab, children: tabs)),
+      ]),
       floatingActionButton: FloatingActionButton.large(
         heroTag: 'pad', onPressed: () => _dial(), shape: const CircleBorder(),
         child: const Icon(Icons.dialpad, size: 34)),

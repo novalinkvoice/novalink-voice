@@ -72,6 +72,7 @@ flutter {
 dependencies {
     // Native Linphone SDK (SIP/TLS + mediastreamer2 media engine)
     implementation("org.linphone:linphone-sdk-android:5.4.0")
+    testImplementation("junit:junit:4.13.2")
     // Firebase Cloud Messaging — the Linphone SDK's FirebaseMessaging service uses
     // this to fetch the FCM token and deliver push-wake messages from Flexisip.
     implementation(platform("com.google.firebase:firebase-bom:34.13.0"))

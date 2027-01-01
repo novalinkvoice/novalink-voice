@@ -26,6 +26,8 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>NovaLink Voice can use Face ID to keep your voicemail and call history private.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>NovaLink Voice uses the microphone for phone calls.</string>
 	<key>NSContactsUsageDescription</key>

@@ -1,17 +1,25 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:device_info_plus/device_info_plus.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 /// NovaLink Voice portal API (voice.novalinkvoice.com). The app signs in with
 /// the user's portal email/password; the portal hands back the SIP line(s)
-/// assigned to that user. The portal session token is kept in the Keystore.
+/// assigned to that user. This phone also gets its own token, kept in the Keystore, which
+/// renews the 24 h session without the password or a 2FA code. An admin can sign one
+/// phone out from the portal, and a password change signs out all of them.
 class Portal {
   Portal._();
   static final Portal I = Portal._();
-  static const base = 'https://voice.novalinkvoice.com/api';
+  static const base = String.fromEnvironment('PORTAL_API', defaultValue: 'https://voice.novalinkvoice.com/api');
   final _store = const FlutterSecureStorage(aOptions: AndroidOptions(encryptedSharedPreferences: true, resetOnError: true));
+
+  /// True once the portal says this phone was signed out. Calls may still work, but
+  /// contacts, voicemail and queues need a fresh sign-in.
+  final needsSignIn = ValueNotifier<bool>(false);
 
   Future<String?> get token => _store.read(key: 'portal_token');
 
@@ -19,38 +27,76 @@ class Portal {
   Future<void> signIn(String email, String password, {String? otp}) async {
     final r = await http.post(Uri.parse('$base/auth/login'),
         headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-        body: {'username': email.trim(), 'password': password, if (otp != null && otp.isNotEmpty) 'otp': otp.trim()},
+        body: {'username': email.trim(), 'password': password, if (otp != null && otp.isNotEmpty) 'otp': otp.trim(),
+          'device_name': await _deviceName()},
     ).timeout(const Duration(seconds: 20));
     if (r.statusCode != 200) {
       final msg = _detail(r);
       throw PortalError(msg, mfaRequired: msg.toLowerCase().contains('mfa'), status: r.statusCode);
     }
-    await _store.write(key: 'portal_token', value: jsonDecode(r.body)['access_token'] as String);
+    await _save(jsonDecode(r.body) as Map, password);
     await _store.write(key: 'portal_email', value: email.trim());
-    // Kept so we can silently renew the session when the 24h token expires —
-    // otherwise portal-backed features (queue chip, voicemail, directory) die
-    // quietly until a manual sign-in. Lives in the same encrypted Keystore.
-    await _store.write(key: 'portal_password', value: password);
+    needsSignIn.value = false;
   }
 
-  Future<void> signOut() => _store.deleteAll();
+  Future<void> _save(Map d, String password) async {
+    await _store.write(key: 'portal_token', value: d['access_token'] as String);
+    final dt = d['device_token'] as String?;
+    if (dt != null) {
+      await _store.write(key: 'device_token', value: dt);
+      await _store.delete(key: 'portal_password');
+    } else {
+      // A portal from before phone tokens: renewing still needs the password.
+      await _store.write(key: 'portal_password', value: password);
+    }
+  }
+
+  Future<String> _deviceName() async {
+    try {
+      final i = DeviceInfoPlugin();
+      if (Platform.isAndroid) { final a = await i.androidInfo; return '${a.manufacturer} ${a.model}'; }
+      if (Platform.isIOS) return (await i.iosInfo).modelName;
+    } catch (_) {}
+    return 'Phone';
+  }
+
+  Future<void> signOut() async { await _store.deleteAll(); needsSignIn.value = false; }
 
   Future<String?> get email => _store.read(key: 'portal_email');
 
-  /// Mint a fresh token from the stored credentials. Returns the new token, or
-  /// null if we can't (no saved creds, the password changed, or MFA is on).
-  Future<String?> _reauth() async {
+  Future<String?>? _renewing;
+  /// Several screens can hit an expired session at once; they share one renewal.
+  Future<String?> _reauth() => _renewing ??= _renew().whenComplete(() => _renewing = null);
+
+  /// A fresh session token, or null if we can't get one right now.
+  Future<String?> _renew() async {
+    final dt = await _store.read(key: 'device_token');
+    if (dt != null) {
+      try {
+        final r = await http.post(Uri.parse('$base/auth/device/renew'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'device_token': dt})).timeout(const Duration(seconds: 20));
+        if (r.statusCode == 401) needsSignIn.value = true;
+        if (r.statusCode != 200) return null;
+        final t = jsonDecode(r.body)['access_token'] as String;
+        await _store.write(key: 'portal_token', value: t);
+        return t;
+      } catch (_) { return null; }
+    }
+    // Signed in with an older version of the app: swap the saved password for a phone token.
     final e = await email;
     final p = await _store.read(key: 'portal_password');
     if (e == null || p == null) return null;
     try {
       final r = await http.post(Uri.parse('$base/auth/login'),
           headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-          body: {'username': e, 'password': p}).timeout(const Duration(seconds: 20));
+          body: {'username': e, 'password': p, 'device_name': await _deviceName()})
+          .timeout(const Duration(seconds: 20));
+      if (r.statusCode == 401) needsSignIn.value = true;
       if (r.statusCode != 200) return null;
-      final t = jsonDecode(r.body)['access_token'] as String;
-      await _store.write(key: 'portal_token', value: t);
-      return t;
+      final d = jsonDecode(r.body) as Map;
+      await _save(d, p);
+      return d['access_token'] as String;
     } catch (_) { return null; }
   }
 

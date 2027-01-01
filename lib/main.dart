@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'app_lock.dart';
 import 'phone.dart';
 import 'portal.dart';
 import 'screens/about_screen.dart';
@@ -47,6 +48,7 @@ class _StartupGateState extends State<StartupGate> {
   Future<void> _route() async {
     await [Permission.microphone, Permission.notification, Permission.bluetoothConnect].request();
     Widget next = const LoginScreen();
+    await AppLock.I.ready;   // before the home screen, so nothing private flashes up
     try {
       final s = await PhoneState.I.status();
       if (s['loggedIn'] == true && await Portal.I.token != null) next = const HomeScreen();

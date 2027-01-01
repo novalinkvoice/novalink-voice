@@ -123,6 +123,7 @@ object Phone {
                 else -> {}
             }
             emit(callEvent(call, state, message))
+            main.post { onCallsChanged?.invoke() }
         }
 
         override fun onAudioDevicesListUpdated(core: Core) {
@@ -217,7 +218,8 @@ object Phone {
     private fun audioRoutes(): List<Map<String, String>> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val eps = NovaLinkConnection.current?.availableEndpoints().orEmpty()
-            if (eps.isNotEmpty()) return eps.map {
+            val order = audioOptions().associate { it.id to it.kind.ordinal }
+            if (eps.isNotEmpty()) return eps.sortedBy { order[it.identifier.toString()] ?: 9 }.map {
                 mapOf("id" to it.identifier.toString(),
                       "type" to endpointTypeName(it.endpointType),
                       "name" to it.endpointName.toString())
@@ -246,9 +248,47 @@ object Phone {
         return NovaLinkConnection.current?.activeEndpoint()?.endpointName?.toString()
     }
 
+    // ---- which device a call starts on: headphones, car, phone. Watch and speaker only by hand. ----
+    val audioPicker = AudioPicker()
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun audioOptions(): List<AudioOption> = NovaLinkConnection.current?.availableEndpoints().orEmpty().mapNotNull {
+        val kind = when (it.endpointType) {
+            CallEndpoint.TYPE_WIRED_HEADSET -> AudioKind.HEADPHONES
+            CallEndpoint.TYPE_BLUETOOTH -> it.endpointName.toString().let { n -> AudioPicker.bluetoothKind(n, bluetoothClass(n)) }
+            CallEndpoint.TYPE_EARPIECE -> AudioKind.PHONE
+            CallEndpoint.TYPE_SPEAKER -> AudioKind.SPEAKER
+            else -> return@mapNotNull null
+        }
+        AudioOption(it.identifier.toString(), kind)
+    }
+
+    /** What the paired device with this name says it is. Null without the Bluetooth permission. */
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun bluetoothClass(name: String): Int? = try {
+        (appCtx.getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager).adapter?.bondedDevices
+            ?.firstOrNull { (it.alias ?: it.name).equals(name, true) || it.name.equals(name, true) }?.bluetoothClass?.deviceClass
+    } catch (e: Exception) { null }
+
+    /** Move the call to the right device if Android chose another one (Android 14+). */
+    private fun preferAudio() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || desiredRoute != null) return
+        val conn = NovaLinkConnection.current ?: return
+        val to = audioPicker.next(audioOptions(), conn.activeEndpoint()?.identifier?.toString(),
+            android.os.SystemClock.elapsedRealtime()) ?: return
+        conn.requestEndpointId(to)
+    }
+
+    /** They answered on the watch or car itself: leave the sound there. */
+    fun keepCurrentAudio() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            NovaLinkConnection.current?.activeEndpoint()?.let { audioPicker.userPicked(it.identifier.toString()) }
+    }
+
     /** Telecom's endpoints (or the active one) changed: realign Linphone's device and refresh the UI. */
     fun onEndpointsChanged() {
         main.post {
+            preferAudio()
             core?.calls?.forEach { applyRoute(it) }
             currentCall?.let { emit(callEvent(it, it.state)) }
         }
@@ -284,6 +324,14 @@ object Phone {
         )
     }
 
+    private fun instanceId(context: Context): String {
+        val prefs = context.getSharedPreferences("sip_instance", Context.MODE_PRIVATE)
+        prefs.getString("uuid", null)?.let { return it }
+        val id = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("uuid", id).commit()
+        return id
+    }
+
     fun ensureCore(context: Context): Core {
         core?.let { return it }
         appCtx = context.applicationContext
@@ -291,7 +339,12 @@ object Phone {
         appCtx.deleteSharedPreferences(LEGACY_PREFS)
         Factory.instance().enableLogcatLogs(true)
         if (BuildConfig.DEBUG) Factory.instance().loggingService.setLogLevel(LogLevel.Debug)
-        val c = Factory.instance().createCore(null, null, appCtx)
+        // Same SIP instance-id (+sip.instance / GRUU) on every launch. With no saved config the SDK
+        // made a new one per process, so a push-woken app registered as a different device and the
+        // waiting call, addressed to the old id, never reached it. Only the id is saved here: a
+        // config file on disk would also hold the SIP password.
+        val config = Factory.instance().createConfigFromString("[misc]\nuuid=${instanceId(appCtx)}\n")
+        val c = Factory.instance().createCoreWithConfig(config, appCtx)
         c.setUserAgent("NovaLink Voice Android", BuildConfig.VERSION_NAME)
         // Verify the server: Let's Encrypt roots shipped in assets (the SDK's own
         // CA bundle predates the current LE chain).
@@ -444,6 +497,9 @@ object Phone {
 
     fun hasCalls() = (core?.callsNb ?: 0) > 0
 
+    /** Set by MainActivity: a call started or ended, so it can leave or join the lock screen. */
+    var onCallsChanged: (() -> Unit)? = null
+
     // ---- calls ----
 
     // ---- emergency calls ----
@@ -535,6 +591,7 @@ object Phone {
     fun answer() {
         // Activate the Telecom call first so the OS grants mic/audio before
         // mediastreamer opens the microphone.
+        audioPicker.answered(android.os.SystemClock.elapsedRealtime())
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) NovaLinkConnection.current?.setActive()
         currentCall?.accept()
     }
@@ -565,6 +622,13 @@ object Phone {
     /** Speaker on, or off = back to the car/headset if one is connected, else the earpiece. */
     fun setSpeaker(on: Boolean) {
         if (on) { setAudioRoute("speaker"); return }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val best = audioPicker.best(audioOptions())
+            if (best != null) {
+                audioPicker.userCleared(android.os.SystemClock.elapsedRealtime())
+                if (NovaLinkConnection.current?.requestEndpointId(best.id) == true) return
+            }
+        }
         val routes = availableRoutes()
         setAudioRoute(when {
             "bluetooth" in routes -> "bluetooth"
@@ -583,7 +647,7 @@ object Phone {
         if (currentCall == null) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val conn = NovaLinkConnection.current
-            if (conn != null && conn.requestEndpointId(id)) return   // Telecom confirms via onCallEndpointChanged
+            if (conn != null && conn.requestEndpointId(id)) { audioPicker.userPicked(id); return }   // Telecom confirms via onCallEndpointChanged
         }
         setAudioRoute(id)
     }
@@ -603,12 +667,25 @@ object Phone {
             else -> CallAudioState.ROUTE_EARPIECE
         }
         val conn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) NovaLinkConnection.current else null
-        if (conn != null && telecomRoute != null) { conn.requestRoute(route); return }
+        if (conn != null && telecomRoute != null) { notePick(route); conn.requestRoute(route); return }
         // Telecom isn't driving yet (still dialing, or unavailable): steer Linphone now and
         // remember the choice so it's honoured the moment Telecom/media comes up.
         desiredRoute = route
         applyRoute(call, route)
         emit(callEvent(call, call.state))
+    }
+
+    /** Remember a route chosen by category, so the automatic choice doesn't undo it. */
+    private fun notePick(route: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val type = when (route) {
+            CallAudioState.ROUTE_SPEAKER -> CallEndpoint.TYPE_SPEAKER
+            CallAudioState.ROUTE_BLUETOOTH -> CallEndpoint.TYPE_BLUETOOTH
+            CallAudioState.ROUTE_WIRED_HEADSET -> CallEndpoint.TYPE_WIRED_HEADSET
+            else -> CallEndpoint.TYPE_EARPIECE
+        }
+        NovaLinkConnection.current?.availableEndpoints()?.firstOrNull { it.endpointType == type }
+            ?.let { audioPicker.userPicked(it.identifier.toString()) }
     }
 
     /** Telecom changed (or confirmed) the route. */
@@ -620,6 +697,7 @@ object Phone {
             val want = desiredRoute       // a route the user picked before Telecom was ready
             if (want != null) {
                 desiredRoute = null       // honour it once, then let Telecom own the route
+                notePick(want)
                 if (want != route && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                     NovaLinkConnection.current?.requestRoute(want)
             }
