@@ -40,6 +40,7 @@ final class Phone: NSObject {
     private let provider: CXProvider
     private let callController = CXCallController()
     /// Call-ID (SIP) -> CallKit UUID, for calls announced by push before the INVITE lands.
+    private var announced: [(callId: String, id: UUID)] = []
     private var pushUUIDs: [String: UUID] = [:]
     /// CallKit UUID -> Linphone call, once the INVITE has arrived (or we dialled out).
     private var calls: [UUID: Call] = [:]
@@ -196,6 +197,8 @@ final class Phone: NSObject {
 
     func pushCurrentState() {
         emit(["type": "registration", "state": lastRegState, "message": lastRegMessage])
+        // The token usually arrives before Flutter starts listening, so repeat it here.
+        emit(["type": "push", "ready": voipToken != nil])
         if let c = core?.currentCall ?? core?.calls.first { emit(callEvent(c, c.state)) }
     }
 
@@ -234,32 +237,35 @@ final class Phone: NSObject {
         }
     }
 
-    /// Stamp our APNs VoIP token into the account so Flexisip can wake us.
+    /// Put our APNs VoIP token in the account's Contact so Flexisip can wake us.
     /// Contact params (RFC 8599, as Flexisip expects): pn-provider=apns|apns.dev,
     /// pn-param=TEAMID.bundle.voip, pn-prid=<token>:voip.
+    ///
+    /// We own PushKit (core.pushNotificationEnabled = false), and in that mode the SDK does
+    /// NOT generate these from pushNotificationConfig: it silently registers without them.
+    /// So they go in as contactUriParameters, with the SDK's own push handling off.
     private func applyPush(to params: AccountParams) {
+        params.pushNotificationAllowed = false
+        params.remotePushNotificationAllowed = false
         guard let token = voipToken else {
             NSLog("NovaLink: applyPush — no VoIP token yet, registering WITHOUT push (app won't ring when closed)")
-            params.pushNotificationAllowed = false; return
-        }
-        params.pushNotificationAllowed = true
-        params.remotePushNotificationAllowed = false
-        guard let cfg = params.pushNotificationConfig else {
-            NSLog("NovaLink: applyPush — pushNotificationConfig is nil, cannot stamp token")
+            params.contactUriParameters = nil
             return
         }
+        params.contactUriParameters = Phone.pushContactParams(token: token)
+    }
+
+    static func pushContactParams(token: String) -> String {
         let bundle = Bundle.main.bundleIdentifier ?? "com.novalinkfiber.novalinkvoice"
         let team = Bundle.main.infoDictionary?["NLTeamID"] as? String ?? ""
         #if DEBUG
-        cfg.provider = "apns.dev"
+        let provider = "apns.dev"
         #else
-        cfg.provider = "apns"
+        let provider = "apns"
         #endif
-        cfg.param = "\(team).\(bundle).voip"
-        cfg.prid = "\(token):voip"
-        cfg.bundleIdentifier = bundle
-        cfg.teamId = team
-        cfg.voipToken = "\(token):voip"
+        return "pn-provider=\(provider);pn-param=\(team).\(bundle).voip;pn-prid=\(token):voip"
+            + ";pn-silent=1;pn-timeout=0;pn-msg-str=IM_MSG;pn-call-str=IC_MSG;pn-groupchat-str=GC_MSG"
+            + ";pn-call-snd=notes_of_the_optimistic.caf;pn-msg-snd=msg.caf"
     }
 
     private func refreshPushParams() {
@@ -451,6 +457,7 @@ final class Phone: NSObject {
                 // ring / answer button (that re-popping is what made decline "not work").
                 let id = UUID()
                 calls[id] = call
+                rememberAnnounced(callId, id)   // its push may still be on the way
                 reportIncoming(id, caller: call.remoteAddress)
             }
         case .Connected:
@@ -474,6 +481,14 @@ final class Phone: NSObject {
             break
         }
         emit(callEvent(call, state, message))
+    }
+
+    /// SIP Call-ID -> CallKit id for calls announced from the INVITE, newest last. When the app is
+    /// awake the INVITE usually beats the push, and the push must not ring a second time.
+    private func rememberAnnounced(_ callId: String, _ id: UUID) {
+        guard !callId.isEmpty else { return }
+        announced.append((callId, id))
+        if announced.count > 20 { announced.removeFirst() }
     }
 
     private func reportIncoming(_ id: UUID, caller: Address?, fallback: String = "NovaLink Voice") {
@@ -520,8 +535,12 @@ extension Phone: PKPushRegistryDelegate {
         let name = (p["display-name"] as? String) ?? (aps["loc-args"] as? [String])?.first
 
         // iOS requirement: report to CallKit before returning, every time.
-        let id = UUID()
-        if !callId.isEmpty { pushUUIDs[callId] = id }
+        // Already announced from the INVITE? Report the same id again: CallKit sees it's the same
+        // call and doesn't ring twice. If that call is already over, show nothing lasting.
+        let known = announced.last(where: { !callId.isEmpty && $0.callId == callId })?.id
+        let alreadyOver = known != nil && calls[known!] == nil
+        let id = alreadyOver ? UUID() : (known ?? UUID())
+        if known == nil, !callId.isEmpty { pushUUIDs[callId] = id }
         let update = CXCallUpdate()
         let number = from.isEmpty ? "NovaLink Voice" : Phone.userPart(from)
         update.remoteHandle = CXHandle(type: .phoneNumber, value: number)
@@ -530,6 +549,10 @@ extension Phone: PKPushRegistryDelegate {
         update.supportsDTMF = true
         update.supportsHolding = true
         provider.reportNewIncomingCall(with: id, update: update) { _ in completion() }
+        if known != nil {
+            if alreadyOver { provider.reportCall(with: id, endedAt: Date(), reason: .remoteEnded) }
+            return
+        }
 
         // Then make sure the Core is registered and pulls the INVITE in.
         ensureCore()

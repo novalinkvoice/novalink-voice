@@ -34,9 +34,20 @@ class _CallScreenState extends State<CallScreen> {
 
   void _changed() {
     final c = p.call;
-    if (c == null && !_popped && mounted) { _popped = true; Navigator.of(context).maybePop(); return; }
+    if (c == null && !_popped && mounted) { _popped = true; _close(); return; }
     if (c != null && c.duration > _secs) _secs = c.duration;
     if (mounted) setState(() {});
+  }
+
+  /// The call is gone, so this screen goes too, along with anything open on top of it
+  /// (transfer box, audio picker). pop(), not maybePop(): PopScope only guards the back
+  /// button, and with the screen off it can still hold the "live call" answer.
+  void _close() {
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    final nav = Navigator.of(context);
+    nav.popUntil((r) => r == route || r.isFirst);
+    if (!route.isFirst) nav.pop();
   }
 
   @override
